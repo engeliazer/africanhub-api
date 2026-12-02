@@ -780,6 +780,235 @@ class AccountingController:
                 'message': f'Error reviewing payment: {str(e)}'
             }
 
+    def _user_role_codes(self, user_id: int) -> set:
+        rows = self.db.query(Role.code).join(
+            UserRole, UserRole.role_id == Role.id
+        ).filter(
+            UserRole.user_id == user_id,
+            UserRole.is_active == True,
+            UserRole.deleted_at.is_(None),
+            Role.deleted_at.is_(None),
+        ).all()
+        return {str(code).upper() for (code,) in rows if code}
+
+    def get_application_approvals(self, role: str = None) -> List[Dict[str, Any]]:
+        """Paid applications waiting for staff review, without bank reconciliation."""
+        if not role:
+            raise BadRequest("Role is required")
+
+        role_code = role.upper()
+        if role_code == 'ACCOUNTANT':
+            statuses = [ApplicationStatus.pending]
+        elif role_code == 'MANAGER':
+            statuses = [ApplicationStatus.verified]
+        elif role_code == 'SYSADMIN':
+            statuses = [ApplicationStatus.pending, ApplicationStatus.verified]
+        else:
+            raise BadRequest(
+                f"Invalid role: {role}. Must be 'MANAGER', 'ACCOUNTANT', or 'SYSADMIN'"
+            )
+
+        payments = self.db.query(Payment).join(
+            PaymentDetail, Payment.id == PaymentDetail.payment_id
+        ).join(
+            Application, PaymentDetail.application_id == Application.id
+        ).filter(
+            Payment.deleted_at.is_(None),
+            Payment.is_active == True,
+            PaymentDetail.deleted_at.is_(None),
+            PaymentDetail.is_active == True,
+            Application.deleted_at.is_(None),
+            Application.is_active == True,
+            Application.payment_status == PaymentStatus.paid,
+            Application.status.in_(statuses),
+        ).distinct().all()
+
+        result = []
+        for payment in payments:
+            payment_data = {
+                'id': payment.id,
+                'transaction_id': payment.transaction_id,
+                'amount': payment.amount,
+                'payment_method': payment.payment_method,
+                'payment_date': payment.payment_date.isoformat() if payment.payment_date else None,
+                'bank_reference': payment.bank_reference,
+                'mobile_number': payment.mobile_number,
+                'description': payment.description,
+                'payment_details': []
+            }
+
+            payment_details = self.db.query(PaymentDetail).filter(
+                PaymentDetail.payment_id == payment.id,
+                PaymentDetail.is_active == True,
+                PaymentDetail.deleted_at.is_(None)
+            ).all()
+
+            for detail in payment_details:
+                application_with_user = self.db.query(Application, User).join(
+                    User, Application.user_id == User.id
+                ).filter(
+                    Application.id == detail.application_id,
+                    Application.is_active == True,
+                    Application.deleted_at.is_(None),
+                    Application.payment_status == PaymentStatus.paid,
+                    Application.status.in_(statuses),
+                ).first()
+
+                if not application_with_user:
+                    continue
+
+                application, user = application_with_user
+                subjects = []
+                for app_detail in application.details or []:
+                    if not app_detail.is_active or app_detail.deleted_at is not None:
+                        continue
+                    subject = app_detail.subject
+                    if subject:
+                        subjects.append({
+                            'id': subject.id,
+                            'name': subject.name,
+                            'code': subject.code,
+                        })
+
+                status_value = application.status.value if hasattr(application.status, 'value') else application.status
+                payment_status_value = (
+                    application.payment_status.value
+                    if hasattr(application.payment_status, 'value')
+                    else application.payment_status
+                )
+                payment_data['payment_details'].append({
+                    'id': detail.id,
+                    'application_id': application.id,
+                    'amount': detail.amount,
+                    'application_status': status_value,
+                    'payment_status': payment_status_value,
+                    'subjects': subjects,
+                    'student': {
+                        'id': user.id,
+                        'name': f"{user.first_name} {user.last_name}",
+                        'email': user.email,
+                    } if user else None
+                })
+
+            if payment_data['payment_details']:
+                result.append(payment_data)
+
+        return result
+
+    def _send_application_approved_sms(self, applicant, user_id: int):
+        if not applicant or not applicant.phone:
+            return
+
+        digits = ''.join(filter(str.isdigit, applicant.phone))
+        if digits.startswith('255'):
+            formatted_phone = digits
+        else:
+            if digits.startswith('0'):
+                digits = digits[1:]
+            if len(digits) > 9:
+                digits = digits[-9:]
+            formatted_phone = f"255{digits}"
+
+        message = (
+            "Welcome to The African Hub. Your application payment has been approved. "
+            "You can now access all the study materials. Happy learning."
+        )
+        SMSService.send_message(
+            phone=formatted_phone,
+            message=message,
+            process_name='payment_approved',
+            created_by=user_id,
+        )
+
+    def review_application_approval(self, payment_id: int, status: str, user_id: int) -> Dict[str, Any]:
+        """Verify or approve a paid application without a bank reconciliation."""
+        try:
+            if status not in ['verified', 'approved']:
+                return {
+                    'status': 'error',
+                    'http_status': 400,
+                    'message': 'Invalid status. Must be verified or approved'
+                }
+
+            role_codes = self._user_role_codes(user_id)
+            is_admin = 'SYSADMIN' in role_codes
+            if status == 'verified' and not (is_admin or 'ACCOUNTANT' in role_codes):
+                return {
+                    'status': 'error',
+                    'http_status': 403,
+                    'message': 'Only an accountant can verify a payment'
+                }
+            if status == 'approved' and not (is_admin or 'MANAGER' in role_codes):
+                return {
+                    'status': 'error',
+                    'http_status': 403,
+                    'message': 'Only a manager can approve a payment'
+                }
+
+            required_status = ApplicationStatus.pending if status == 'verified' else ApplicationStatus.verified
+
+            payment = self.db.query(Payment).filter(
+                Payment.id == payment_id,
+                Payment.is_active == True,
+                Payment.deleted_at.is_(None),
+            ).first()
+            if not payment:
+                return {
+                    'status': 'error',
+                    'http_status': 404,
+                    'message': 'Payment not found'
+                }
+
+            applications = self.db.query(Application).join(
+                PaymentDetail, Application.id == PaymentDetail.application_id
+            ).filter(
+                PaymentDetail.payment_id == payment.id,
+                PaymentDetail.is_active == True,
+                PaymentDetail.deleted_at.is_(None),
+                Application.is_active == True,
+                Application.deleted_at.is_(None),
+                Application.status == required_status,
+            ).all()
+
+            if not applications:
+                waiting_for = 'verification' if status == 'verified' else 'approval'
+                return {
+                    'status': 'error',
+                    'http_status': 400,
+                    'message': f'This payment is not waiting for {waiting_for}'
+                }
+
+            next_status = ApplicationStatus.verified if status == 'verified' else ApplicationStatus.approved
+            for application in applications:
+                application.status = next_status
+                application.updated_at = datetime.utcnow()
+                application.updated_by = user_id
+                if status == 'approved':
+                    open_periods_for_approved_application(self.db, application, int(user_id))
+                    applicant = self.db.query(User).filter(User.id == application.user_id).first()
+                    self._send_application_approved_sms(applicant, user_id)
+
+            self.db.commit()
+            return {
+                'status': 'success',
+                'http_status': 200,
+                'message': f'Payment {status} successfully',
+                'data': {
+                    'payment_id': payment.id,
+                    'new_status': status,
+                    'application_ids': [application.id for application in applications],
+                }
+            }
+        except Exception as e:
+            self.db.rollback()
+            print(f"Error in review_application_approval: {str(e)}")
+            traceback.print_exc()
+            return {
+                'status': 'error',
+                'http_status': 500,
+                'message': f'Error reviewing application: {str(e)}'
+            }
+
     def get_reconciliation_summary(self, start_date: datetime, end_date: datetime) -> Dict[str, Any]:
         """Get reconciliation summary for a specific date range"""
         try:
@@ -1591,6 +1820,45 @@ def get_pending_payments(role):
         return jsonify({'status': 'error', 'message': str(e)}), 400
     except Exception as e:
         print(f"Error in get_pending_payments endpoint: {str(e)}")
+        traceback.print_exc()
+        return jsonify({
+            'status': 'error',
+            'message': str(e)
+        }), 500
+
+@accounting_bp.route('/application-approvals/<role>', methods=['GET'])
+@jwt_required()
+def get_application_approvals(role):
+    """List paid applications waiting for verify or approve, without reconciliation."""
+    try:
+        payments = accounting_controller.get_application_approvals(role)
+        return jsonify({
+            'status': 'success',
+            'data': payments
+        }), 200
+    except BadRequest as e:
+        return jsonify({'status': 'error', 'message': str(e)}), 400
+    except Exception as e:
+        print(f"Error in get_application_approvals endpoint: {str(e)}")
+        traceback.print_exc()
+        return jsonify({
+            'status': 'error',
+            'message': str(e)
+        }), 500
+
+@accounting_bp.route('/application-approvals/<int:payment_id>/<status>', methods=['POST'])
+@jwt_required()
+def review_application_approval(payment_id: int, status: str):
+    """Verify or approve a payment without a bank reconciliation record."""
+    try:
+        current_user_id = get_jwt_identity()
+        result = accounting_controller.review_application_approval(
+            payment_id, status, int(current_user_id)
+        )
+        http_status = result.pop('http_status', 200)
+        return jsonify(result), http_status
+    except Exception as e:
+        print(f"Error in review_application_approval endpoint: {str(e)}")
         traceback.print_exc()
         return jsonify({
             'status': 'error',
