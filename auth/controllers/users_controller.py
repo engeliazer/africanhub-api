@@ -7,7 +7,7 @@ from werkzeug.security import generate_password_hash
 from flask_jwt_extended import jwt_required, get_jwt_identity
 
 from auth.models.models import User, UserRole, Role
-from auth.models.schemas import UserCreate, UserUpdate, UserResponse, RoleInDB
+from auth.models.schemas import UserCreate, UserInDB, UserUpdate, UserResponse, RoleInDB
 
 class UsersController:
     def __init__(self, db: Session):
@@ -71,10 +71,10 @@ class UsersController:
             raise NotFound("User not found")
         return self._to_response(user)
 
-    def get_users(self) -> List[UserResponse]:
-        """Get all users"""
+    def get_users(self) -> List[UserInDB]:
+        """Get all users without roles or devices."""
         users = self.db.query(User).all()
-        return [self._to_response(user) for user in users]
+        return [self._to_list_item(user) for user in users]
 
     def update_user(self, user_id: int, user_update: UserUpdate) -> UserResponse:
         """Update a user"""
@@ -95,6 +95,27 @@ class UsersController:
         except IntegrityError:
             self.db.rollback()
             raise BadRequest("Email or phone already exists")
+
+    def _to_list_item(self, user: User) -> UserInDB:
+        """User fields for the list. Roles and devices are loaded by user id."""
+        return UserInDB(
+            id=user.id,
+            first_name=user.first_name,
+            middle_name=user.middle_name,
+            last_name=user.last_name,
+            phone=user.phone,
+            email=user.email,
+            status=user.status,
+            registration_mode=user.registration_mode,
+            reset_password=user.reset_password,
+            created_by=user.created_by,
+            updated_by=user.updated_by,
+            email_verified_at=user.email_verified_at,
+            remember_token=user.remember_token,
+            created_at=user.created_at,
+            updated_at=user.updated_at,
+            deleted_at=user.deleted_at,
+        )
 
     def _to_response(self, user: User) -> UserResponse:
         """Convert User model to UserResponse schema"""

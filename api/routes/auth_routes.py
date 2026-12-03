@@ -53,6 +53,24 @@ def get_users():
     finally:
         db.close()
 
+def _device_payload(device):
+    return {
+        "id": device.id,
+        "user_id": device.user_id,
+        "visitor_id": device.visitor_id,
+        "mobile_device_id": device.mobile_device_id,
+        "browser_name": device.browser_name,
+        "browser_version": device.browser_version,
+        "os_name": device.os_name,
+        "os_version": device.os_version,
+        "hardware_info": device.hardware_info,
+        "is_primary": device.is_primary,
+        "last_used": device.last_used.isoformat() if device.last_used else None,
+        "created_at": device.created_at.isoformat() if device.created_at else None,
+        "updated_at": device.updated_at.isoformat() if device.updated_at else None,
+    }
+
+
 @auth_bp.route('/users/<int:user_id>', methods=['GET'])
 @jwt_required()
 def get_user(user_id):
@@ -61,7 +79,10 @@ def get_user(user_id):
     try:
         users_controller = UsersController(db)
         user = users_controller.get_user(user_id)
-        return jsonify(user.dict())
+        devices = DeviceFingerprintService(db).get_user_devices(user_id)
+        payload = user.dict()
+        payload["devices"] = [_device_payload(device) for device in devices]
+        return jsonify(payload)
     except Exception as e:
         return jsonify({"error": str(e)}), 404
     finally:
@@ -155,25 +176,7 @@ def get_user_devices(user_id):
         
         # Get devices
         devices = device_service.get_user_devices(user_id)
-        
-        # Serialize devices
-        serialized_devices = []
-        for device in devices:
-            serialized_devices.append({
-                "id": device.id,
-                "user_id": device.user_id,
-                "visitor_id": device.visitor_id,
-                "mobile_device_id": device.mobile_device_id,
-                "browser_name": device.browser_name,
-                "browser_version": device.browser_version,
-                "os_name": device.os_name,
-                "os_version": device.os_version,
-                "hardware_info": device.hardware_info,
-                "is_primary": device.is_primary,
-                "last_used": device.last_used.isoformat() if device.last_used else None,
-                "created_at": device.created_at.isoformat() if device.created_at else None,
-                "updated_at": device.updated_at.isoformat() if device.updated_at else None
-            })
+        serialized_devices = [_device_payload(device) for device in devices]
         
         return jsonify({
             "status": "success",
