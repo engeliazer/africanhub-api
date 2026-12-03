@@ -9,7 +9,6 @@ from database.db_connector import db_session
 from auth.services.device_fingerprint_service import (
     DeviceFingerprintService,
     parse_device_fingerprint_from_request,
-    parse_mobile_device_id,
 )
 from datetime import datetime, timedelta
 import os
@@ -427,42 +426,19 @@ def get_materials():
         if not fingerprint_data:
             return jsonify({
                 "status": "error",
-                "message": (
-                    "Device fingerprint is required. Send JSON body with "
-                    "device_fingerprint (POST recommended) or device_fingerprint query param."
-                ),
+                "message": "Device fingerprint is required",
             }), 400
 
-        try:
-            mobile_device_id = parse_mobile_device_id(request, fingerprint_data)
-        except ValueError as device_id_err:
-            return jsonify({
-                "status": "error",
-                "message": str(device_id_err),
-            }), 400
-            
-        # Initialize device fingerprint service
         device_service = DeviceFingerprintService(db_session)
-        
-        # Get or create device record, then authorize.
-        # A payload device_id is checked against the saved hash before fingerprints.
-        request_visitor_id = fingerprint_data.get("visitorId")
-        try:
-            device, access = device_service.authorize_materials_access(
-                current_user_id,
-                fingerprint_data,
-                mobile_device_id,
-                current_user_id,
-            )
-        except ValueError as reg_err:
-            if "database constraint on visitor_id" in str(reg_err):
-                device = None
-                access = device_service.get_device_access_status(
-                    current_user_id, request_visitor_id
-                )
-            else:
-                raise
-
+        device = device_service.get_or_create_device(
+            current_user_id,
+            fingerprint_data,
+            current_user_id,
+        )
+        access = device_service.get_device_access_status(
+            current_user_id,
+            device.visitor_id,
+        )
         is_authorized = access["is_authorized"]
         
         # Get pagination and filter parameters from query string
@@ -524,6 +500,11 @@ def get_materials():
                     "requires_drm": material.requires_drm
                 })
 
+        reported_total = total if is_authorized else 0
+        denial_html = (
+            "<div>Materials can be opened from one registered device per user. "
+            "Use the original device and browser, or contact the administrator.</div>"
+        )
         return jsonify({
             "status": "success",
             "device_verification": {
@@ -533,33 +514,23 @@ def get_materials():
                     if is_authorized
                     else "Device not authorized to access materials. Please contact administrator."
                 ),
-                "device_id": device.id if device else access.get("device_id"),
-                "mobile_device_id": device.mobile_device_id if device else mobile_device_id,
-                "visitor_id": request_visitor_id,
+                "message_html": None if is_authorized else denial_html,
+                "device_id": device.id,
                 "is_primary": access["device_is_primary"],
-                "device_registered": device is not None,
-                "reason": access["reason"],
-                "primary_device_id": access["primary_device_id"],
-                "primary_visitor_id": access["primary_visitor_id"],
                 "last_used": (
                     device.last_used.isoformat()
-                    if device and device.last_used
+                    if device.last_used
                     else None
                 ),
             },
             "data": {
                 "items": serialized_materials,
-                "total": total if is_authorized else 0,
+                "total": reported_total,
                 "page": page,
                 "per_page": per_page,
-                "pages": (total + per_page - 1) // per_page
+                "pages": (reported_total + per_page - 1) // per_page if reported_total else 0
             }
         })
-    except ValueError as e:
-        return jsonify({
-            "status": "error",
-            "message": str(e),
-        }), 400
     except Exception as e:
         logger.exception("get_materials: %s", e)
         return jsonify({
