@@ -33,13 +33,11 @@ def create_user():
 @auth_bp.route('/users', methods=['GET'])
 @jwt_required()
 def get_users():
-    skip = request.args.get('skip', 0, type=int)
-    limit = request.args.get('limit', 100, type=int)
     current_user = get_jwt_identity()
     db = get_db()
     try:
         users_controller = UsersController(db)
-        users = users_controller.get_users(skip, limit)
+        users = users_controller.get_users()
         return jsonify({
             "status": "success",
             "message": "Users retrieved successfully",

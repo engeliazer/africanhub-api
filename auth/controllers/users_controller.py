@@ -71,9 +71,9 @@ class UsersController:
             raise NotFound("User not found")
         return self._to_response(user)
 
-    def get_users(self, skip: int = 0, limit: int = 100) -> List[UserResponse]:
-        """Get all users with pagination"""
-        users = self.db.query(User).offset(skip).limit(limit).all()
+    def get_users(self) -> List[UserResponse]:
+        """Get all users"""
+        users = self.db.query(User).all()
         return [self._to_response(user) for user in users]
 
     def update_user(self, user_id: int, user_update: UserUpdate) -> UserResponse:
