@@ -33,10 +33,8 @@ def guard_vdocipher_study_period():
         video_id = (request.view_args or {}).get("video_id")
         if not video_id:
             return None
-        material = db_session.query(SubtopicMaterial).filter_by(vdocipher_video_id=video_id).first()
-        if not material:
-            return None
-        return block_material_response(db_session, material.id)
+        from study_access.guards import block_video_response
+        return block_video_response(db_session, video_id)
     return None
 
 # Lazy initialization - only create service when needed
@@ -100,14 +98,16 @@ def get_video_otp(video_id):
         if not user:
             raise NotFound('User not found')
         
-        # Find material by VdoCipher video ID
-        material = db_session.query(SubtopicMaterial).filter_by(
+        materials = db_session.query(SubtopicMaterial).filter_by(
             vdocipher_video_id=video_id
-        ).first()
-        
+        ).all()
+        material = next((row for row in materials if row.video_status == "ready"), None)
+        if material is None and materials:
+            material = materials[0]
+
         if not material:
             raise NotFound('Video not found')
-        
+
         # Check video status
         if material.video_status != 'ready':
             return jsonify({

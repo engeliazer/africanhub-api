@@ -162,6 +162,30 @@ def _latest_approved_application_id(db: Session, user_id: int, subject_id: int) 
     return row.id if row else None
 
 
+def ensure_video_access(db: Session, user_id: int, video_id: str) -> Optional[dict]:
+    """Allow playback of a VdoCipher id when any attached material is studiable.
+
+    The same video is often copied onto more than one subject. A copy the
+    learner has not started is started from their approved application.
+    """
+    materials = (
+        db.query(SubtopicMaterial)
+        .filter(SubtopicMaterial.vdocipher_video_id == video_id)
+        .all()
+    )
+    if not materials:
+        return None
+
+    denial = None
+    for material in materials:
+        block = ensure_material_access(db, user_id, material.id)
+        if block is None:
+            return None
+        if denial is None or block.get("code") == STUDY_NOT_STARTED:
+            denial = block
+    return denial
+
+
 def ensure_material_access(db: Session, user_id: int, material_id: int) -> Optional[dict]:
     """Allow this material, starting the first study period when it has not begun.
 
