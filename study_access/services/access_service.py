@@ -13,6 +13,7 @@ from study_access.services.rules import (
     MAX_EXTENSIONS,
     PERIOD_EXTENSION,
     PERIOD_INITIAL,
+    STUDY_NOT_STARTED,
     STUDY_PERIOD_ENDED,
     StudyAccessError,
     classify_study_window,
@@ -137,9 +138,59 @@ def material_block(db: Session, user_id: int, material_id: int) -> Optional[dict
             "message": "Your study period has ended. Apply again to continue.",
         }
     return {
-        "code": "study_not_started",
+        "code": STUDY_NOT_STARTED,
         "message": "Start studying to open this material.",
     }
+
+
+def _latest_approved_application_id(db: Session, user_id: int, subject_id: int) -> Optional[int]:
+    row = (
+        db.query(Application.id)
+        .join(ApplicationDetail, ApplicationDetail.application_id == Application.id)
+        .filter(
+            Application.user_id == user_id,
+            ApplicationDetail.subject_id == subject_id,
+            Application.status == ApplicationStatus.approved,
+            Application.is_active.is_(True),
+            Application.deleted_at.is_(None),
+            ApplicationDetail.is_active.is_(True),
+            ApplicationDetail.deleted_at.is_(None),
+        )
+        .order_by(Application.id.desc())
+        .first()
+    )
+    return row.id if row else None
+
+
+def ensure_material_access(db: Session, user_id: int, material_id: int) -> Optional[dict]:
+    """Allow this material, starting the first study period when it has not begun.
+
+    An ended period stays closed. A learner with no approved application for
+    the subject stays blocked.
+    """
+    block = material_block(db, user_id, material_id)
+    if not block or block.get("code") != STUDY_NOT_STARTED:
+        return block
+
+    subject_id = subject_id_for_material(db, material_id)
+    if subject_id is None:
+        return None
+    application_id = _latest_approved_application_id(db, user_id, subject_id)
+    if application_id is None:
+        return block
+
+    try:
+        StudyAccessService(db).start_period(user_id, application_id, subject_id)
+    except StudyAccessError as exc:
+        db.rollback()
+        if material_block(db, user_id, material_id) is None:
+            return None
+        return {
+            "code": exc.code or block["code"],
+            "message": exc.message,
+            "status_code": exc.status_code,
+        }
+    return material_block(db, user_id, material_id)
 
 
 def subject_has_study_period(db: Session, user_id: int, subject_id: int) -> bool:
