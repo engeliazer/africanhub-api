@@ -147,7 +147,7 @@ The request returns as soon as the rows are saved. Sending continues in the back
     "pending": 2,
     "sent": 0,
     "failed": 0,
-    "queued_via_celery": true
+    "queued_via_celery": false
   }
 }
 ```
@@ -169,7 +169,7 @@ Poll `GET /api/sms/batches/<batch_id>` about every 10 seconds. Stop when `data.s
 }
 ```
 
-Apply migration `gp6e7f8a9b0c` before using this path. The mail Celery worker consumes the batch from the `mail_processing` queue. If Celery cannot accept the task, the API process sends on a background thread instead. Restart that worker after deploying so it loads the SMS task.
+Apply migration `gp6e7f8a9b0c` before using this path. The API process sends the batch on a background thread after the response is returned. A later status poll starts that work again when a batch is still `processing` and still has pending recipients. `queued_via_celery` stays false.
 
 ## SMS audit records and batch references
 

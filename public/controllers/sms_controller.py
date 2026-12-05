@@ -16,7 +16,11 @@ import requests
 from datetime import datetime, time
 from typing import List, Dict, Any, Optional
 from dotenv import load_dotenv
-from public.services.sms_batch_processor import batch_progress, create_and_start_sms_batch
+from public.services.sms_batch_processor import (
+    batch_progress,
+    create_and_start_sms_batch,
+    resume_sms_batch_if_pending,
+)
 
 load_dotenv()
 
@@ -369,6 +373,8 @@ def get_sms_batch_status(batch_id):
             .all()
         )
         progress = batch_progress(batch.status, {status: count for status, count in grouped})
+        if batch.status == "processing" and progress["pending"] > 0:
+            resume_sms_batch_if_pending(batch.id)
         return jsonify(success=True, data={
             'batch_id': batch.id,
             'batch_name': batch.batch_name,

@@ -10,6 +10,7 @@ logger = logging.getLogger(__name__)
 BATCH_PROCESSING = "processing"
 BATCH_COMPLETED = "completed"
 RECIPIENT_PENDING = "pending"
+RECIPIENT_SENDING = "sending"
 RECIPIENT_SENT = "sent"
 RECIPIENT_FAILED = "failed"
 
@@ -19,7 +20,7 @@ _active_batches_lock = threading.Lock()
 
 def batch_progress(status: str, counts: Dict[str, int]) -> Dict[str, Any]:
     """Collapse recipient statuses into the payload the client polls."""
-    pending = int(counts.get(RECIPIENT_PENDING) or 0)
+    pending = int(counts.get(RECIPIENT_PENDING) or 0) + int(counts.get(RECIPIENT_SENDING) or 0)
     sent = int(counts.get(RECIPIENT_SENT) or 0)
     failed = int(counts.get(RECIPIENT_FAILED) or 0)
     return {
@@ -104,14 +105,10 @@ def create_and_start_sms_batch(
     finally:
         session.close()
 
+    # The API process sends the batch. Queuing to the mail worker left batches
+    # pending whenever that worker had not loaded this task.
     queued_via_celery = False
-    try:
-        from tasks_sms import process_sms_batch
-        process_sms_batch.delay(batch_id)
-        queued_via_celery = True
-    except Exception as exc:
-        logger.warning("Celery unavailable for SMS batch %s, using background thread: %s", batch_id, exc)
-        start_sms_batch_background(batch_id)
+    start_sms_batch_background(batch_id)
 
     progress = batch_progress(BATCH_PROCESSING, {RECIPIENT_PENDING: len(recipients)})
     return {
@@ -152,6 +149,23 @@ def process_sms_batch(batch_id: int) -> None:
             )
             if not recipient:
                 break
+            claimed = (
+                session.query(SmsBatchRecipient)
+                .filter(
+                    SmsBatchRecipient.id == recipient.id,
+                    SmsBatchRecipient.status == RECIPIENT_PENDING,
+                )
+                .update(
+                    {
+                        SmsBatchRecipient.status: RECIPIENT_SENDING,
+                        SmsBatchRecipient.updated_at: datetime.utcnow(),
+                    },
+                    synchronize_session=False,
+                )
+            )
+            session.commit()
+            if claimed != 1:
+                continue
             try:
                 result = _send_recipient(recipient, batch)
             except Exception as exc:
@@ -164,6 +178,17 @@ def process_sms_batch(batch_id: int) -> None:
                 batch_id, recipient.id, recipient.phone, recipient.status,
             )
 
+        still_open = (
+            session.query(SmsBatchRecipient)
+            .filter(
+                SmsBatchRecipient.batch_id == batch_id,
+                SmsBatchRecipient.status.in_((RECIPIENT_PENDING, RECIPIENT_SENDING)),
+            )
+            .count()
+        )
+        if still_open:
+            logger.info("SMS batch %s still has %s open recipients", batch_id, still_open)
+            return
         batch.status = BATCH_COMPLETED
         batch.completed_at = datetime.utcnow()
         batch.updated_at = datetime.utcnow()
@@ -185,6 +210,11 @@ def _run_sms_batch_safe(batch_id: int) -> None:
     finally:
         with _active_batches_lock:
             _active_batch_ids.discard(batch_id)
+
+
+def resume_sms_batch_if_pending(batch_id: int) -> bool:
+    """Start sending for a batch whose queued worker never picked it up."""
+    return start_sms_batch_background(batch_id)
 
 
 def start_sms_batch_background(batch_id: int) -> bool:

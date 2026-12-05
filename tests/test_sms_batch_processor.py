@@ -63,6 +63,8 @@ class SmsBatchProcessorTests(unittest.TestCase):
         chain = Mock()
         chain.filter.return_value = chain
         chain.order_by.return_value = chain
+        chain.update.return_value = 1
+        chain.count.return_value = 0
         chain.first.side_effect = list(first_results)
         session.query.return_value = chain
         return session
