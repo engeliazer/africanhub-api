@@ -377,6 +377,59 @@ class SmsLog(Base):
         return f"<SmsLog(id={self.id}, recipient={self.recipient}, process={self.process_name}, status={self.status})>"
 
 
+class SmsBatch(Base):
+    """Queued bulk SMS. Recipients are sent one at a time after the HTTP request returns."""
+
+    __tablename__ = "sms_batches"
+
+    id = Column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True, index=True)
+    batch_name = Column(String(255), nullable=True, index=True)
+    sender_id = Column(String(100), nullable=True)
+    status = Column(String(20), nullable=False, default="processing", index=True)
+    created_by = Column(BigInteger().with_variant(Integer, "sqlite"), ForeignKey("users.id"), nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+    started_at = Column(DateTime, nullable=True)
+    completed_at = Column(DateTime, nullable=True)
+
+    recipients = relationship(
+        "SmsBatchRecipient",
+        back_populates="batch",
+        cascade="all, delete-orphan",
+    )
+
+    def __repr__(self):
+        return f"<SmsBatch(id={self.id}, status={self.status}, name={self.batch_name})>"
+
+
+class SmsBatchRecipient(Base):
+    """One personalized SMS waiting in a batch, then marked sent or failed."""
+
+    __tablename__ = "sms_batch_recipients"
+
+    id = Column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True, index=True)
+    batch_id = Column(
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("sms_batches.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    phone = Column(String(32), nullable=False)
+    recipient_name = Column(String(255), nullable=True)
+    message = Column(Text, nullable=False)
+    sender_id = Column(String(100), nullable=True)
+    status = Column(String(20), nullable=False, default="pending", index=True)
+    error_message = Column(Text, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+    processed_at = Column(DateTime, nullable=True)
+
+    batch = relationship("SmsBatch", back_populates="recipients")
+
+    def __repr__(self):
+        return f"<SmsBatchRecipient(id={self.id}, phone={self.phone}, status={self.status})>"
+
+
 class MailBatchStatus(str, Enum):
     pending = "PENDING"
     processing = "PROCESSING"

@@ -27,6 +27,8 @@ Every attempted message writes a `sms_logs` row with provider `mastercodes`, acc
 
 `send_messages` sends individual messages so each recipient retains its own text and audit row. Overall success requires all recipients to succeed; `data` includes `results`, `accepted`, and `failed`. This path does not use the asynchronous bulk gateway endpoint.
 
+`POST /api/sms/send-batch` does not call `send_messages` inside the request. It saves the personalized recipients and returns HTTP 202 while a background worker sends them one at a time through the same single-recipient `/send` path.
+
 Registration still returns HTTP 201 for a created account, with an additional `data.sms` object containing `success` and `message`. A failed SMS does not undo registration. The frontend can show a notification failure using this object.
 
 ## Balance and top-up
@@ -126,10 +128,48 @@ Submit `POST /api/sms/send-batch` with a shared message and named recipients:
 ```
 
 The frontend submits JSON containing each recipient’s `number` and `name`, plus the shared message template. No Excel file is required by this API.
-The backend replaces every `[NAME]` with the recipient's name before sending and auditing.
-A message without `[NAME]` is sent unchanged to everyone. Invalid numbers or missing names
-reject the whole request before sending. The legacy per-recipient `{phone, message}` format
+The backend replaces every `[NAME]` with the recipient's name before it saves the batch.
+A message without `[NAME]` is stored unchanged for everyone. Invalid numbers or missing names
+reject the whole request before any row is saved. The legacy per-recipient `{phone, message}` format
 remains supported when the shared `message` field is absent.
+
+The request returns as soon as the rows are saved. Sending continues in the background, one Mastercodes `/send` call per recipient. HTTP 202:
+
+```json
+{
+  "success": true,
+  "message": "SMS batch is processing",
+  "data": {
+    "batch_id": 15,
+    "batch_name": "November welcome messages",
+    "status": "processing",
+    "total": 2,
+    "pending": 2,
+    "sent": 0,
+    "failed": 0,
+    "queued_via_celery": true
+  }
+}
+```
+
+Poll `GET /api/sms/batches/<batch_id>` about every 10 seconds. Stop when `data.status` is `completed`. `pending` is still queued, `sent` is provider acceptance, and `failed` is a provider or validation failure. A completed batch can contain both sent and failed recipients. Each attempt still writes an `sms_logs` row.
+
+```json
+{
+  "success": true,
+  "data": {
+    "batch_id": 15,
+    "batch_name": "November welcome messages",
+    "status": "completed",
+    "total": 2,
+    "pending": 0,
+    "sent": 2,
+    "failed": 0
+  }
+}
+```
+
+Apply migration `gp6e7f8a9b0c` before using this path. The mail Celery worker consumes the batch from the `mail_processing` queue. If Celery cannot accept the task, the API process sends on a background thread instead. Restart that worker after deploying so it loads the SMS task.
 
 ## SMS audit records and batch references
 

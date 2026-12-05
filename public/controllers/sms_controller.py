@@ -16,6 +16,7 @@ import requests
 from datetime import datetime, time
 from typing import List, Dict, Any, Optional
 from dotenv import load_dotenv
+from public.services.sms_batch_processor import batch_progress, create_and_start_sms_batch
 
 load_dotenv()
 
@@ -296,10 +297,13 @@ def send_sms():
 @sms_bp.route('/api/sms/send-batch', methods=['POST'])
 def send_sms_batch():
     """
-    Send multiple SMS. Body: {
+    Queue multiple SMS and return while sending continues in the background.
+    Body: {
       "recipients": [ {"phone": "...", "message": "..."}, ... ],
-      "sender": "..." (optional)
+      "sender": "..." (optional),
+      "batch_name": "..." (optional)
     }
+    A shared "message" template may use [NAME] with recipients of number and name.
     """
     data = request.get_json() or {}
     recipients = data.get('recipients', [])
@@ -335,13 +339,47 @@ def send_sms_batch():
     elif any(not isinstance(recipient, dict) for recipient in recipients):
         return jsonify(success=False, message='Each recipient must be an object'), 400
 
-    result = SMSService.send_messages(
-        recipients, default_sender=sender, process_name='api_send_batch',
-        batch_name=batch_name
-    )
-    if not result['success']:
-        return jsonify(result), 400
-    return jsonify(result)
+    try:
+        result = create_and_start_sms_batch(
+            recipients, sender=sender, batch_name=batch_name,
+        )
+    except Exception:
+        logger.exception("send_sms_batch")
+        return jsonify(success=False, message='Unable to start SMS batch'), 500
+    return jsonify(result), 202
+
+
+@sms_bp.route('/api/sms/batches/<int:batch_id>', methods=['GET'])
+def get_sms_batch_status(batch_id):
+    """Return queued, sent, and failed counts for a background SMS batch."""
+    from database.db_connector import get_db
+    from applications.models.models import SmsBatch, SmsBatchRecipient
+    from sqlalchemy import func
+
+    db = None
+    try:
+        db = get_db()
+        batch = db.query(SmsBatch).filter(SmsBatch.id == batch_id).first()
+        if not batch:
+            return jsonify(success=False, message='SMS batch not found'), 404
+        grouped = (
+            db.query(SmsBatchRecipient.status, func.count(SmsBatchRecipient.id))
+            .filter(SmsBatchRecipient.batch_id == batch_id)
+            .group_by(SmsBatchRecipient.status)
+            .all()
+        )
+        progress = batch_progress(batch.status, {status: count for status, count in grouped})
+        return jsonify(success=True, data={
+            'batch_id': batch.id,
+            'batch_name': batch.batch_name,
+            **progress,
+        })
+    except Exception:
+        logger.exception("get_sms_batch_status")
+        return jsonify(success=False, message='Unable to read SMS batch status'), 500
+    finally:
+        if db is not None:
+            db.close()
 
 
 # --- Custom / broadcast SMS helpers ---
