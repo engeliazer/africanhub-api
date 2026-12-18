@@ -152,7 +152,7 @@ The request returns as soon as the rows are saved. Sending continues in the back
 }
 ```
 
-Poll `GET /api/sms/batches/<batch_id>` about every 10 seconds. Stop when `data.status` is `completed`. `pending` is still queued, `sent` is provider acceptance, and `failed` is a provider or validation failure. A completed batch can contain both sent and failed recipients. Each attempt still writes an `sms_logs` row.
+Poll `GET /api/sms/batches/<batch_id>` every 5 seconds. Stop when `data.status` is `completed`. `pending` is still queued, `sent` is provider acceptance, and `failed` is a provider or validation failure. A completed batch can contain both sent and failed recipients. Each attempt still writes an `sms_logs` row.
 
 ```json
 {

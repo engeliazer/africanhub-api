@@ -1039,37 +1039,45 @@ def delete_subject(subject_id):
     finally:
         db.close()
 
-# Topic routes
-@topics_bp.route('/topics', methods=['GET'])
-@jwt_required()
-def get_topics():
+TOPIC_ADMIN_ROLE_CODES = {"SUPADM", "SYSADMIN", "FACILITATOR"}
+
+
+def _user_can_list_all_topics(db, user_id) -> bool:
+    from auth.models.models import User, UserRole, Role
+
+    user = db.query(User).filter(User.id == user_id).first()
+    if user is not None and user.is_admin:
+        return True
+    codes = {
+        code
+        for (code,) in db.query(Role.code)
+        .join(UserRole, UserRole.role_id == Role.id)
+        .filter(
+            UserRole.user_id == user_id,
+            UserRole.is_active.is_(True),
+            UserRole.deleted_at.is_(None),
+        )
+        .all()
+    }
+    return bool(codes & TOPIC_ADMIN_ROLE_CODES)
+
+
+def _list_topics(active_only: bool):
+    db = get_db()
     try:
-        db = get_db()
-        
-        # Get query parameters
         subject_id = request.args.get('subject_id', type=int)
         page = request.args.get('page', 1, type=int)
         per_page = request.args.get('per_page', 10, type=int)
-        
-        # Calculate offset
         offset = (page - 1) * per_page
-        
-        # Build query
+
         query = db.query(Topic)
-        
-        # Apply subject filter if provided
         if subject_id:
             query = query.filter(Topic.subject_id == subject_id)
-        
-        # Get total count
+        if active_only:
+            query = query.filter(Topic.is_active.is_(True))
+
         total_count = query.count()
-        
-        # Get paginated topics
-        topics = query.order_by(Topic.code.asc())\
-            .offset(offset)\
-            .limit(per_page)\
-            .all()
-        
+        topics = query.order_by(Topic.code.asc()).offset(offset).limit(per_page).all()
         return jsonify({
             "status": "success",
             "data": {
@@ -1089,6 +1097,30 @@ def get_topics():
         }), 500
     finally:
         db.close()
+
+
+# Topic routes
+@topics_bp.route('/topics', methods=['GET'])
+@jwt_required()
+def get_topics():
+    """Learner list. Inactive topics are omitted."""
+    return _list_topics(active_only=True)
+
+
+@topics_bp.route('/admin/topics', methods=['GET'])
+@jwt_required()
+def get_admin_topics():
+    """Admin list. Includes inactive topics."""
+    db = get_db()
+    try:
+        if not _user_can_list_all_topics(db, get_jwt_identity()):
+            return jsonify({
+                "status": "error",
+                "message": "Admin privileges required"
+            }), 403
+    finally:
+        db.close()
+    return _list_topics(active_only=False)
 
 @topics_bp.route('/topics/<int:topic_id>', methods=['GET'])
 @jwt_required()
